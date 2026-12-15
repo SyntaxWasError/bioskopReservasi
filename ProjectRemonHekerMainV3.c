@@ -3,16 +3,20 @@
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
-#include <time.h> // waktu pemesanan tiket (menu 2)
+#include <stddef.h> // offsetof() untuk membaca film.dat format lama
+#include <time.h>   // waktu pemesanan tiket (menu 2)
 #include <windows.h>
+#include <conio.h> // _getch() untuk input password admin (huruf disembunyikan jadi '*')
 
 /*
  * CATATAN PENGEMBANGAN:
  * - Nama seat diisi dengan format (baris = A-Z), (kolom = 1-9)
  * - UserChoice * Normal price rumus untuk pembelian tiket bioskop
  * - Katalog dan tiga film awal dibaca dari film.dat saat program mulai
- * - Regular price 150k, VIP 225k, discount avail 20%
- * - Add film, delete film, edit film UNTUK FILM
+ * - Harga tiket per film (Regular & VIP) disimpan di film.dat dan diatur admin, discount avail 20%
+ *   (film.dat format lama yang belum ada harganya tetap bisa dibaca: harganya 150k / 225k)
+ * - Role Admin DONE: login username & password, tambah / edit / hapus film (termasuk harga) -> film.dat,
+ *   kelola pesanan (pakai menu riwayat yang sama dengan user)
  * - Sudah dibuat: menu input kursi, format judul, struct data untuk film
  * - Fitur utama: lihat film sedang tayang, pesan tiket film, cek ulang detail tiket
  * - Menu 2 (pesan tiket) DONE: pesanan -> tiket.dat (struct data_tiket), kursi per tanggal, film & jam -> kursi.dat
@@ -45,8 +49,8 @@
 #define MAKS_FILM 10 // kapasitas array film
 #define JML_KURSI 30 // 5 baris (A-E) x 6 kolom, sama dengan format_bioskop
 #define MAKS_TIKET 6 // maksimal tiket dalam 1 kali pesan
-#define HARGA_REGULAR 150000
-#define HARGA_VIP 225000
+#define HARGA_REGULAR_AWAL 150000   // harga untuk film dari film.dat format lama (belum ada harga)
+#define HARGA_VIP_AWAL 225000
 #define PERSEN_DISKON 20            // diskon 20% ...
 #define MIN_TIKET_DISKON 3          // ... berlaku kalau beli minimal 3 tiket
 #define NAMA_FILE_TIKET "tiket.dat" // riwayat pesanan (bisa dibaca menu 3)
@@ -58,6 +62,18 @@
 #define BATAS_TAYANG (21 * 60) // tayang terakhir paling lambat mulai jam 21:00
 #define JEDA_TAYANG 30         // jeda antar tayang (bersih-bersih studio + iklan), menit
 #define JML_HARI 3             // jumlah pilihan tanggal nonton (mulai hari ini)
+
+// ==========================================
+// KONFIGURASI ADMIN
+// ==========================================
+
+#define ADMIN_USERNAME "admin"
+#define ADMIN_PASSWORD "ngawi123"
+#define MAKS_LOGIN 3       // kesempatan login, kalau salah terus kembali ke pilih role
+#define DURASI_MIN 30      // batas durasi film (menit) waktu tambah / edit film
+#define DURASI_MAKS 300
+#define HARGA_MIN 10000    // batas harga tiket waktu diisi admin
+#define HARGA_MAKS 1000000
 
 // ==========================================
 // STRUCT & VARIABEL GLOBAL
@@ -81,7 +97,15 @@ typedef struct
     // sinopsis
     char sinopsis[200];
 
+    // harga tiket film ini (diatur admin). Sengaja ditaruh paling akhir supaya
+    // film.dat format lama (tanpa harga) masih bisa dibaca, lihat muat_film()
+    int harga_regular;
+    int harga_vip;
+
 } data_film;
+
+// Ukuran 1 record film.dat format lama = data_film tanpa 2 kolom harga di akhir
+#define UKURAN_FILM_LAMA offsetof(data_film, harga_regular)
 
 int availKursi[30] = {0}; // global array of index kursi
 
@@ -128,6 +152,7 @@ void pesan_tiket(void);
 void lihat_film(void);
 void format_input_teks(const char *label, char *hasil, int ukuran);
 void tolak_input(const char *pesan);
+void format_rupiah(int nilai, char *hasil); // dipakai disp_film untuk harga film
 
 // ==========================================
 // FUNGSI UTILITAS TERMINAL
@@ -519,6 +544,12 @@ void disp_film(data_film data[])
             teks_jam_tayang(data[i].menit, teks_jadwal);
             printf("     %s%-13s :%s", CLR_GRAY, "Jam Tayang", CLR_RESET);
             cetak_paragraf(teks_jadwal, 21, UI_WIDTH);
+
+            char rp[20]; // harga tiket film ini
+            format_rupiah(data[i].harga_regular, rp);
+            printf("     %s%-13s :%s %s%s%s\n", CLR_GRAY, "Harga Regular", CLR_RESET, CLR_WHITE, rp, CLR_RESET);
+            format_rupiah(data[i].harga_vip, rp);
+            printf("     %s%-13s :%s %s%s%s\n", CLR_GRAY, "Harga VIP", CLR_RESET, CLR_WHITE, rp, CLR_RESET);
             printf("     %s%-13s :%s %s%02d/%02d/%04d%s\n", CLR_GRAY, "Tanggal Rilis", CLR_RESET, CLR_WHITE, data[i].dd, data[i].mm, data[i].yyyy, CLR_RESET);
 
             printf("     %s%-13s :%s", CLR_GRAY, "Sinopsis", CLR_RESET);
@@ -552,11 +583,14 @@ static int data_film_valid(const data_film data[], size_t jumlah)
             continue;
         }
         // Sisakan ruang untuk jam mulai, jeda, dan pembulatan ke 15 menit.
+        // Harga harus positif dan tidak lebih dari HARGA_MAKS (supaya total bayar muat di int).
         if (memchr(f->judul, '\0', sizeof(f->judul)) == NULL ||
             memchr(f->author, '\0', sizeof(f->author)) == NULL ||
             memchr(f->genre, '\0', sizeof(f->genre)) == NULL ||
             memchr(f->sinopsis, '\0', sizeof(f->sinopsis)) == NULL ||
-            f->menit <= 0 || f->menit > INT_MAX - BATAS_TAYANG - JEDA_TAYANG - 14)
+            f->menit <= 0 || f->menit > INT_MAX - BATAS_TAYANG - JEDA_TAYANG - 14 ||
+            f->harga_regular <= 0 || f->harga_regular > HARGA_MAKS ||
+            f->harga_vip <= 0 || f->harga_vip > HARGA_MAKS)
         {
             return 0;
         }
@@ -596,9 +630,14 @@ int simpan_film(const data_film data[], size_t jumlah)
 }
 
 // Baca hingga MAKS_FILM record. Isi array hanya setelah seluruh file lolos cek.
+// Format lama (record tanpa harga, UKURAN_FILM_LAMA byte) juga bisa dibaca: harga
+// filmnya diisi HARGA_REGULAR_AWAL & HARGA_VIP_AWAL, lalu ikut tersimpan dengan format
+// baru waktu admin menyimpan film.
 int muat_film(data_film data[MAKS_FILM])
 {
     data_film dari_file[MAKS_FILM] = {0};
+    unsigned char isi[sizeof(dari_file)]; // isi mentah film.dat
+    size_t jumlah;
     FILE *fp = fopen(NAMA_FILE_FILM, "rb");
     if (fp == NULL)
     {
@@ -606,7 +645,7 @@ int muat_film(data_film data[MAKS_FILM])
         return 0;
     }
 
-    size_t byte_dibaca = fread(dari_file, 1, sizeof(dari_file), fp);
+    size_t byte_dibaca = fread(isi, 1, sizeof(isi), fp);
     int byte_tambahan = fgetc(fp);
     int galat_baca = ferror(fp);
     int galat_tutup = fclose(fp) != 0;
@@ -616,8 +655,28 @@ int muat_film(data_film data[MAKS_FILM])
         fprintf(stderr, "Gagal membaca %s.\n", NAMA_FILE_FILM);
         return 0;
     }
-    if (byte_tambahan != EOF || byte_dibaca % sizeof(data_film) != 0 ||
-        !data_film_valid(dari_file, byte_dibaca / sizeof(data_film)))
+
+    if (byte_tambahan == EOF && byte_dibaca % sizeof(data_film) == 0)
+    { // format baru: tiap film sudah punya harga
+        jumlah = byte_dibaca / sizeof(data_film);
+        memcpy(dari_file, isi, byte_dibaca);
+    }
+    else if (byte_tambahan == EOF && byte_dibaca % UKURAN_FILM_LAMA == 0)
+    { // format lama: belum ada harga -> pakai harga awal
+        jumlah = byte_dibaca / UKURAN_FILM_LAMA;
+        for (size_t i = 0; i < jumlah; i++)
+        {
+            memcpy(&dari_file[i], isi + i * UKURAN_FILM_LAMA, UKURAN_FILM_LAMA);
+            dari_file[i].harga_regular = HARGA_REGULAR_AWAL;
+            dari_file[i].harga_vip = HARGA_VIP_AWAL;
+        }
+    }
+    else
+    {
+        jumlah = MAKS_FILM + 1; // ukuran file tidak cocok dengan format mana pun
+    }
+
+    if (jumlah > MAKS_FILM || !data_film_valid(dari_file, jumlah))
     {
         fprintf(stderr, "Format %s tidak valid.\n", NAMA_FILE_FILM);
         return 0;
@@ -1335,9 +1394,9 @@ void isi_detail_tiket(data_tiket *t, int idx, int *kursi)
         tolak_input("Nama pemesan tidak boleh kosong!");
     }
 
-    // b. tipe tiket
-    format_rupiah(HARGA_REGULAR, rp_reg);
-    format_rupiah(HARGA_VIP, rp_vip);
+    // b. tipe tiket (harga mengikuti film yang dipilih)
+    format_rupiah(film[idx].harga_regular, rp_reg);
+    format_rupiah(film[idx].harga_vip, rp_vip);
     snprintf(opsi_reg, sizeof(opsi_reg), "Regular  -  %s / tiket", rp_reg);
     snprintf(opsi_vip, sizeof(opsi_vip), "VIP      -  %s / tiket", rp_vip);
     const char *opsi_tipe[] = {opsi_reg, opsi_vip};
@@ -1347,12 +1406,12 @@ void isi_detail_tiket(data_tiket *t, int idx, int *kursi)
     if (format_input("Tipe tiket", 1, 2) == 1)
     {
         strcpy(t->tipe, "Regular");
-        t->harga_satuan = HARGA_REGULAR;
+        t->harga_satuan = film[idx].harga_regular;
     }
     else
     {
         strcpy(t->tipe, "VIP");
-        t->harga_satuan = HARGA_VIP;
+        t->harga_satuan = film[idx].harga_vip;
     }
 
     // c. jumlah tiket
@@ -1649,6 +1708,20 @@ int cari_hari_tiket(const data_tiket *t)
     return -1;
 }
 
+// Cari indeks film dari judul di tiket (dipakai untuk harga film waktu tipe tiket diubah).
+// -1 kalau filmnya sudah tidak ada.
+int cari_film_tiket(const data_tiket *t)
+{
+    for (int f = 0; f < MAKS_FILM; f++)
+    {
+        if (strlen(film[f].judul) > 0 && strcmp(film[f].judul, t->judul) == 0)
+        {
+            return f;
+        }
+    }
+    return -1;
+}
+
 // Cek jam tayang tiket sudah lewat (tanggal lewat, atau hari ini & jam mulai sudah lewat)
 int tiket_sudah_lewat(const data_tiket *t)
 {
@@ -1887,12 +1960,63 @@ int cari_biner_kode(const data_tiket *arr, int kiri, int kanan, int nomor)
     return cari_biner_kode(arr, tengah + 1, kanan, nomor);
 }
 
+// ---------- Cek tiket.dat ----------
+
+// Cek isi tiket.dat cocok dengan struct data_tiket versi ini. tiket.dat dari versi program lain
+// (ukuran / urutan isi struct beda) terbaca acak di riwayat (nama kosong, harga & diskon aneh),
+// dan pesanan baru ikut rusak karena ditambahkan di belakangnya.
+// Mengembalikan 1 kalau aman (atau belum ada pesanan), 0 kalau tidak cocok.
+int tiket_dat_valid(void)
+{
+    int jumlah = 0, valid = 1;
+    long ukuran;
+    data_tiket *arr;
+    FILE *fp = fopen(NAMA_FILE_TIKET, "rb");
+
+    if (fp == NULL)
+    {
+        return 1; // belum ada pesanan sama sekali
+    }
+    fseek(fp, 0, SEEK_END);
+    ukuran = ftell(fp);
+    fclose(fp);
+    if (ukuran < 0 || ukuran % (long)sizeof(data_tiket) != 0)
+    {
+        return 0; // ukuran file bukan kelipatan ukuran 1 pesanan
+    }
+
+    arr = muat_semua_tiket(&jumlah);
+    for (int i = 0; i < jumlah && valid; i++)
+    {
+        const data_tiket *t = &arr[i];
+        // tiap pesanan: teks berakhiran '\0', kode urut (NGW-0001, NGW-0002, ...),
+        // jumlah tiket 0 (dibatalkan) s/d MAKS_TIKET, tipe Regular / VIP
+        if (memchr(t->kode, '\0', sizeof(t->kode)) == NULL ||
+            memchr(t->waktu, '\0', sizeof(t->waktu)) == NULL ||
+            memchr(t->nama, '\0', sizeof(t->nama)) == NULL ||
+            memchr(t->judul, '\0', sizeof(t->judul)) == NULL ||
+            memchr(t->tanggal, '\0', sizeof(t->tanggal)) == NULL ||
+            memchr(t->jam_tayang, '\0', sizeof(t->jam_tayang)) == NULL ||
+            memchr(t->tipe, '\0', sizeof(t->tipe)) == NULL ||
+            nomor_dari_kode(t->kode) != i + 1 ||
+            t->jumlah < 0 || t->jumlah > MAKS_TIKET ||
+            (strcmp(t->tipe, "Regular") != 0 && strcmp(t->tipe, "VIP") != 0))
+        {
+            valid = 0;
+        }
+    }
+    free(arr);
+    return valid;
+}
+
 // ---------- Tampilan riwayat ----------
 
 // Tampilkan daftar riwayat (yang sudah disaring & diurutkan). Gaya sama dengan disp_film.
+// Harga per tiket yang tampil = harga waktu dipesan (tersimpan di tiket.dat), jadi pesanan lama
+// tidak ikut berubah kalau admin mengganti harga film sesudahnya.
 void tampilkan_riwayat(const data_tiket *arr, const int urut[], int tampil, const char *kunci, int mode)
 {
-    char teks[48], rp[20];
+    char teks[48], rp[20], rp_satuan[20];
     int total_bayar = 0;
 
     for (int i = 0; i < tampil; i++)
@@ -1929,12 +2053,23 @@ void tampilkan_riwayat(const data_tiket *arr, const int urut[], int tampil, cons
     {
         const data_tiket *t = &arr[urut[i]];
 
+        format_rupiah(t->harga_satuan, rp_satuan);
         format_rupiah(t->total, rp);
         printf(" %s[%d]%s %s%s%s - %s%s%s\n", CLR_BOLD CLR_YELLOW, i + 1, CLR_RESET,
                CLR_BOLD CLR_WHITE, t->kode, CLR_RESET, CLR_WHITE, t->nama, CLR_RESET);
         printf("     %s%s%s\n", CLR_WHITE, t->judul, CLR_RESET);
         printf("     %s%s, %.5s%s\n", CLR_GRAY, t->tanggal, t->jam_tayang, CLR_RESET); // jam mulai saja
-        printf("     %s%d tiket %s | %s%s\n", CLR_GRAY, t->jumlah, t->tipe, rp, CLR_RESET);
+        // harga per tiket & total bayar ditulis terpisah supaya tidak tertukar
+        printf("     %s%d tiket %s x %s%s\n", CLR_GRAY, t->jumlah, t->tipe, rp_satuan, CLR_RESET);
+        if (t->diskon > 0)
+        {
+            printf("     %sTotal bayar%s %s%s%s %s(diskon %d%%)%s\n", CLR_GRAY, CLR_RESET,
+                   CLR_WHITE, rp, CLR_RESET, CLR_GRAY, t->diskon, CLR_RESET);
+        }
+        else
+        {
+            printf("     %sTotal bayar%s %s%s%s\n", CLR_GRAY, CLR_RESET, CLR_WHITE, rp, CLR_RESET);
+        }
         garis('-', UI_WIDTH, CLR_GRAY);
     }
 }
@@ -2030,9 +2165,16 @@ void ubah_pesanan(data_tiket *arr, int jumlah, const int urut[], int tampil)
     }
     else
     {
-        // b. tipe tiket baru -> subtotal, diskon & total dihitung ulang
-        format_rupiah(HARGA_REGULAR, rp_reg);
-        format_rupiah(HARGA_VIP, rp_vip);
+        // b. tipe tiket baru -> subtotal, diskon & total dihitung ulang pakai harga film tiket ini
+        int idx_film = cari_film_tiket(&arr[idx]);
+        if (idx_film == -1)
+        {
+            printf(" %sFilm pesanan ini sudah tidak ada, tipe tidak bisa diubah.%s\n", CLR_RED, CLR_RESET);
+            tekan_enter();
+            return;
+        }
+        format_rupiah(film[idx_film].harga_regular, rp_reg);
+        format_rupiah(film[idx_film].harga_vip, rp_vip);
         snprintf(opsi_reg, sizeof(opsi_reg), "Regular  -  %s / tiket", rp_reg);
         snprintf(opsi_vip, sizeof(opsi_vip), "VIP      -  %s / tiket", rp_vip);
         const char *opsi_tipe[] = {opsi_reg, opsi_vip};
@@ -2053,12 +2195,12 @@ void ubah_pesanan(data_tiket *arr, int jumlah, const int urut[], int tampil)
         if (pil == 1)
         {
             strcpy(arr[idx].tipe, "Regular");
-            arr[idx].harga_satuan = HARGA_REGULAR;
+            arr[idx].harga_satuan = film[idx_film].harga_regular;
         }
         else
         {
             strcpy(arr[idx].tipe, "VIP");
-            arr[idx].harga_satuan = HARGA_VIP;
+            arr[idx].harga_satuan = film[idx_film].harga_vip;
         }
         hitung_harga_tiket(&arr[idx]); // fungsi yang sudah ada
     }
@@ -2303,6 +2445,659 @@ void riwayat_pesanan(void)
 }
 
 // ==========================================
+// ROLE ADMIN: LOGIN & KELOLA DATA
+// ==========================================
+// Alur : pilih role Admin -> login (username & password, salah maks 3x)
+//        -> menu admin: lihat film / tambah / edit / hapus film / kelola pesanan
+// File : film.dat  -> ditulis ulang tiap film ditambah, diedit (termasuk harga tiketnya),
+//                     atau dihapus (simpan_film)
+//        kursi.dat -> denah kursi film yang dihapus / diganti durasinya dikosongkan
+//        tiket.dat -> judul film di pesanan ikut diganti kalau judul filmnya diedit
+// Aturan: film yang masih punya pesanan aktif (jam tayang belum lewat) tidak bisa dihapus
+//         dan durasinya tidak bisa diubah, supaya kursi & jam tayang pesanan itu tidak kacau.
+//         Batalkan dulu pesanannya lewat menu Kelola Pesanan Tiket.
+
+// ---------- Login ----------
+
+// Input password di dalam tabel (tampilan sama dengan format_input_teks), tapi huruf yang
+// diketik disembunyikan jadi '*'. Pakai _getch() dari conio.h supaya ketikan tidak tampil.
+void format_input_password(const char *label, char *hasil, int ukuran)
+{
+    int col = (int)strlen(label) + 6;    // posisi kursor tepat setelah "|  <label> : "
+    int sisa_spasi = UI_WIDTH - col - 1; // sisa ruang sampai garis '|' kanan
+    int len = 0;
+
+    // 1. gambar baris input + garis penutup, lalu pindahkan kursor ke dalam kotak
+    printf("%s|%s  %s%s : %s%*s%s|%s\n",
+           CLR_CYAN, CLR_RESET,
+           CLR_YELLOW, label, CLR_WHITE,
+           sisa_spasi, "",
+           CLR_CYAN, CLR_RESET);
+    garis('=', UI_WIDTH, CLR_CYAN);
+    printf("\033[2A\033[%dC", col);
+    fflush(stdout);
+
+    // 2. baca huruf satu per satu sampai Enter
+    while (1)
+    {
+        int c = _getch();
+
+        if (c == '\r' || c == '\n' || c == EOF)
+        {
+            break;
+        }
+        if (c == 0 || c == 224)
+        { // tombol khusus (panah, F1, dll.) -> buang kode keduanya
+            _getch();
+            continue;
+        }
+        if (c == '\b')
+        { // backspace -> hapus 1 huruf terakhir
+            if (len > 0)
+            {
+                len--;
+                printf("\b \b");
+                fflush(stdout);
+            }
+            continue;
+        }
+        if (isprint(c) && len < ukuran - 1)
+        {
+            hasil[len++] = (char)c;
+            putchar('*');
+            fflush(stdout);
+        }
+    }
+    hasil[len] = '\0';
+
+    printf("\033[2B\r"); // Enter tidak tercetak, jadi turun 2 baris ke bawah garis penutup tabel
+}
+
+// Login admin: username & password harus sama dengan ADMIN_USERNAME & ADMIN_PASSWORD.
+// Mengembalikan 1 kalau berhasil, 0 kalau salah MAKS_LOGIN kali atau user pilih kembali.
+int login_admin(void)
+{
+    char username[30], password[30], pesan[48];
+
+    system("cls");
+    judul("LOGIN ADMIN NGAWIFLIX");
+    printf(" %sMasukkan username & password admin.%s\n", CLR_GRAY, CLR_RESET);
+    garis('=', UI_WIDTH, CLR_CYAN);
+
+    for (int coba = 1; coba <= MAKS_LOGIN; coba++)
+    {
+        format_input_teks("Username (0 = kembali)", username, sizeof(username));
+        if (strcmp(username, "0") == 0)
+        {
+            return 0;
+        }
+        format_input_password("Password", password, sizeof(password));
+
+        if (strcmp(username, ADMIN_USERNAME) == 0 && strcmp(password, ADMIN_PASSWORD) == 0)
+        {
+            printf(" %sLogin berhasil! Selamat bekerja, admin.%s\n", CLR_GREEN, CLR_RESET);
+            tekan_enter();
+            return 1;
+        }
+
+        if (coba < MAKS_LOGIN)
+        {
+            snprintf(pesan, sizeof(pesan), "Username/password salah! Sisa %d kali.", MAKS_LOGIN - coba);
+            tolak_input(pesan);  // error di kotak password, lalu kotak password dihapus
+            hapus_area_bawah(2); // hapus juga kotak username -> ulang dari username
+        }
+    }
+
+    printf(" %sLogin gagal %d kali, kembali ke pilih role.%s\n", CLR_RED, MAKS_LOGIN, CLR_RESET);
+    tekan_enter();
+    return 0;
+}
+
+// ---------- Helper data film ----------
+
+// Cari slot film kosong pertama (judul kosong). -1 kalau semua slot sudah terisi.
+int cari_slot_kosong(void)
+{
+    for (int i = 0; i < MAKS_FILM; i++)
+    {
+        if (strlen(film[i].judul) == 0)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Hitung slot film yang terisi
+int hitung_film(void)
+{
+    int jumlah = 0;
+    for (int i = 0; i < MAKS_FILM; i++)
+    {
+        if (strlen(film[i].judul) > 0)
+        {
+            jumlah++;
+        }
+    }
+    return jumlah;
+}
+
+// Cari film lain yang judulnya sama (huruf besar / kecil dianggap sama), selain slot 'kecuali'.
+// Judul film tidak boleh kembar, karena tiket & kursi mencocokkan film lewat judulnya.
+int cari_judul_film(const char *judul_film, int kecuali)
+{
+    for (int i = 0; i < MAKS_FILM; i++)
+    {
+        if (i != kecuali && strlen(film[i].judul) > 0 && banding_teks(film[i].judul, judul_film) == 0)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Hitung pesanan aktif 1 film: belum dibatalkan & jam tayangnya belum lewat
+int hitung_pesanan_aktif(const char *judul_film)
+{
+    int jumlah = 0, aktif = 0;
+    data_tiket *arr = muat_semua_tiket(&jumlah); // fungsi menu 3
+
+    for (int i = 0; i < jumlah; i++)
+    {
+        if (tiket_aktif(&arr[i]) && strcmp(arr[i].judul, judul_film) == 0 && !tiket_sudah_lewat(&arr[i]))
+        {
+            aktif++;
+        }
+    }
+    free(arr);
+    return aktif;
+}
+
+// Ganti judul film di semua pesanan (tiket.dat) waktu judul filmnya diedit, supaya pesanan
+// tetap cocok dengan filmnya (misalnya waktu dibatalkan, kursinya bisa dikembalikan)
+void ganti_judul_di_tiket(const char *judul_lama, const char *judul_baru)
+{
+    int jumlah = 0, berubah = 0;
+    data_tiket *arr = muat_semua_tiket(&jumlah);
+
+    for (int i = 0; i < jumlah; i++)
+    {
+        if (strcmp(arr[i].judul, judul_lama) == 0)
+        {
+            strcpy(arr[i].judul, judul_baru);
+            berubah = 1;
+        }
+    }
+    if (berubah)
+    {
+        simpan_semua_tiket(arr, jumlah);
+    }
+    free(arr);
+}
+
+// Kosongkan denah kursi 1 slot film di semua tanggal (kursi.dat). Dipakai waktu film
+// dihapus, ditambah ke slot kosong, atau durasinya diubah (jam tayangnya jadi beda)
+void kosongkan_kursi_film(int idx_film)
+{
+    muat_kursi_harian();
+    for (int h = 0; h < JML_HARI; h++)
+    {
+        memset(kursiHarian[h].kursi[idx_film], 0, sizeof(kursiHarian[h].kursi[idx_film]));
+    }
+    simpan_kursi_harian();
+}
+
+// Tampilkan detail 1 film (gaya sama dengan disp_film & cetak_tiket)
+void cetak_detail_film(const data_film *f)
+{
+    char teks[64];
+
+    baris_info("Judul Film", f->judul);
+    baris_info("Author", f->author);
+    baris_info("Genre", f->genre);
+    snprintf(teks, sizeof(teks), "%d Jam %d Menit", f->menit / 60, f->menit % 60);
+    baris_info("Durasi", teks);
+    teks_jam_tayang(f->menit, teks); // jam tayang otomatis dari durasi
+    printf(" %s%-13s :%s", CLR_GRAY, "Jam Tayang", CLR_RESET);
+    cetak_paragraf(teks, 17, UI_WIDTH);
+    format_rupiah(f->harga_regular, teks);
+    baris_info("Harga Regular", teks);
+    format_rupiah(f->harga_vip, teks);
+    baris_info("Harga VIP", teks);
+    snprintf(teks, sizeof(teks), "%02d/%02d/%04d", f->dd, f->mm, f->yyyy);
+    baris_info("Tanggal Rilis", teks);
+    printf(" %s%-13s :%s", CLR_GRAY, "Sinopsis", CLR_RESET);
+    cetak_paragraf(f->sinopsis, 17, UI_WIDTH);
+    garis('=', UI_WIDTH, CLR_CYAN);
+}
+
+// ---------- Input data film ----------
+
+// Input teks wajib diisi dengan batas panjang (ukuran = ukuran array, termasuk '\0')
+void input_teks_film(const char *label, char *hasil, int ukuran)
+{
+    char buf[64], pesan[48];
+
+    while (1)
+    {
+        format_input_teks(label, buf, sizeof(buf));
+        if (strlen(buf) == 0)
+        {
+            tolak_input("Tidak boleh kosong!");
+        }
+        else if ((int)strlen(buf) > ukuran - 1)
+        {
+            snprintf(pesan, sizeof(pesan), "Maksimal %d karakter!", ukuran - 1);
+            tolak_input(pesan);
+        }
+        else
+        {
+            strcpy(hasil, buf);
+            return;
+        }
+    }
+}
+
+// Input judul film: wajib diisi, maks 49 karakter, dan tidak boleh sama dengan film lain.
+// 'kecuali' = slot film yang sedang diedit (-1 waktu tambah film). Mengembalikan 0 kalau batal.
+int input_judul_film(const char *label, char *hasil, int kecuali)
+{
+    char buf[64], pesan[48];
+    int maks = (int)sizeof(film[0].judul) - 1;
+
+    while (1)
+    {
+        format_input_teks(label, buf, sizeof(buf));
+        if (strcmp(buf, "0") == 0)
+        {
+            return 0;
+        }
+        if (strlen(buf) == 0)
+        {
+            tolak_input("Judul film tidak boleh kosong!");
+        }
+        else if ((int)strlen(buf) > maks)
+        {
+            snprintf(pesan, sizeof(pesan), "Judul maksimal %d karakter!", maks);
+            tolak_input(pesan);
+        }
+        else if (cari_judul_film(buf, kecuali) != -1)
+        {
+            tolak_input("Judul film itu sudah ada!");
+        }
+        else
+        {
+            strcpy(hasil, buf);
+            return 1;
+        }
+    }
+}
+
+// Cek tanggal valid (termasuk 29 Februari di tahun kabisat)
+int tanggal_valid(int dd, int mm, int yyyy)
+{
+    int hari_bulan[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+
+    if (yyyy < 1900 || yyyy > 2100 || mm < 1 || mm > 12)
+    {
+        return 0;
+    }
+    if ((yyyy % 4 == 0 && yyyy % 100 != 0) || yyyy % 400 == 0)
+    {
+        hari_bulan[1] = 29;
+    }
+    return dd >= 1 && dd <= hari_bulan[mm - 1];
+}
+
+// Input tanggal rilis dengan format dd/mm/yyyy, contoh 13/11/2025
+void input_tanggal_rilis(data_film *f)
+{
+    char buf[32], sisa;
+    int dd, mm, yyyy;
+
+    while (1)
+    {
+        format_input_teks("Tgl rilis (dd/mm/yyyy)", buf, sizeof(buf));
+        if (sscanf(buf, "%d/%d/%d %c", &dd, &mm, &yyyy, &sisa) == 3 && tanggal_valid(dd, mm, yyyy))
+        {
+            f->dd = dd;
+            f->mm = mm;
+            f->yyyy = yyyy;
+            return;
+        }
+        tolak_input("Tanggal tidak valid! Contoh: 13/11/2025");
+    }
+}
+
+// Input sinopsis (maks 199 karakter). Tidak pakai kotak tabel karena teksnya lebih panjang
+// dari lebar tabel, jadi diketik di baris ">>" seperti input kursi.
+void input_sinopsis(char *hasil, int ukuran)
+{
+    char buf[256];
+    int awal, akhir;
+
+    while (1)
+    {
+        printf(" %sSinopsis%s %s(maks %d karakter)%s\n %s>> %s",
+               CLR_YELLOW, CLR_RESET, CLR_GRAY, ukuran - 1, CLR_RESET, CLR_BOLD CLR_CYAN, CLR_RESET);
+        fflush(stdout);
+
+        if (fgets(buf, sizeof(buf), stdin) == NULL)
+        {
+            buf[0] = '\0';
+        }
+        else if (strchr(buf, '\n') == NULL)
+        {
+            bersihkan_buffer(); // kepanjangan -> buang sisanya
+        }
+        buf[strcspn(buf, "\r\n")] = '\0';
+
+        // buang spasi di awal & akhir (sama seperti format_input_teks)
+        awal = 0;
+        while (buf[awal] == ' ')
+        {
+            awal++;
+        }
+        akhir = (int)strlen(buf) - 1;
+        while (akhir >= awal && buf[akhir] == ' ')
+        {
+            akhir--;
+        }
+        buf[akhir + 1] = '\0';
+
+        if (strlen(buf + awal) == 0)
+        {
+            printf(" %sSinopsis tidak boleh kosong!%s\n", CLR_RED, CLR_RESET);
+        }
+        else if ((int)strlen(buf + awal) > ukuran - 1)
+        {
+            printf(" %sSinopsis maksimal %d karakter!%s\n", CLR_RED, ukuran - 1, CLR_RESET);
+        }
+        else
+        {
+            strcpy(hasil, buf + awal);
+            return;
+        }
+    }
+}
+
+// Input 1 harga tiket, boleh pakai titik (contoh 150.000). Harus HARGA_MIN - HARGA_MAKS.
+int input_harga(const char *label)
+{
+    char buf[32], angka[32], rp_min[20], rp_maks[20], pesan[64];
+
+    format_rupiah(HARGA_MIN, rp_min);
+    format_rupiah(HARGA_MAKS, rp_maks);
+    snprintf(pesan, sizeof(pesan), "Harga harus %s - %s!", rp_min, rp_maks);
+
+    while (1)
+    {
+        int j = 0;
+
+        format_input_teks(label, buf, sizeof(buf));
+        for (int i = 0; buf[i] != '\0'; i++)
+        {
+            if (buf[i] != '.')
+            { // buang titik pemisah ribuan
+                angka[j++] = buf[i];
+            }
+        }
+        angka[j] = '\0';
+
+        if (semua_angka(angka) && strlen(angka) <= 7 &&
+            atoi(angka) >= HARGA_MIN && atoi(angka) <= HARGA_MAKS)
+        {
+            return atoi(angka);
+        }
+        tolak_input(pesan);
+    }
+}
+
+// Input harga tiket Regular & VIP untuk 1 film (VIP tidak boleh lebih murah dari Regular)
+void input_harga_film(data_film *f)
+{
+    f->harga_regular = input_harga("Harga Regular (Rp)");
+    while (1)
+    {
+        f->harga_vip = input_harga("Harga VIP (Rp)");
+        if (f->harga_vip >= f->harga_regular)
+        {
+            return;
+        }
+        tolak_input("Harga VIP tidak boleh di bawah Regular!");
+    }
+}
+
+// Tampilkan semua film lalu pilih nomornya. Mengembalikan indeks film, atau -1 kalau kembali.
+int pilih_film_admin(const char *judul_halaman)
+{
+    int no;
+
+    system("cls");
+    if (tampilkan_hasil_cari("") == 0)
+    {
+        tekan_enter(); // belum ada film sama sekali
+        return -1;
+    }
+    printf("\n");
+    judul(judul_halaman);
+    while (1)
+    {
+        no = format_input("Nomor film (0 = kembali)", 0, MAKS_FILM);
+        if (no == 0)
+        {
+            return -1;
+        }
+        if (strlen(film[no - 1].judul) == 0)
+        {
+            tolak_input("Film nomor itu tidak ada!");
+            continue;
+        }
+        return no - 1;
+    }
+}
+
+// ---------- CREATE: tambah film ----------
+
+void tambah_film(void)
+{
+    const char *opsi_simpan[] = {"Ya, simpan film ini", "Tidak, batalkan"};
+    data_film baru;
+    char teks[48];
+    int slot = cari_slot_kosong();
+
+    if (slot == -1)
+    {
+        printf(" %sSlot film penuh (maks %d film). Hapus film lain dulu.%s\n", CLR_RED, MAKS_FILM, CLR_RESET);
+        tekan_enter();
+        return;
+    }
+    memset(&baru, 0, sizeof(baru));
+
+    system("cls");
+    judul("TAMBAH FILM BARU");
+    snprintf(teks, sizeof(teks), "%d dari %d film", hitung_film(), MAKS_FILM);
+    baris_info("Film tayang", teks);
+    snprintf(teks, sizeof(teks), "%d - %d menit", DURASI_MIN, DURASI_MAKS);
+    baris_info("Batas durasi", teks);
+    baris_info("Jam tayang", "otomatis dari durasi");
+    baris_info("Harga tiket", "diisi per film");
+    garis('=', UI_WIDTH, CLR_CYAN);
+
+    if (!input_judul_film("Judul film (0 = batal)", baru.judul, -1))
+    {
+        return;
+    }
+    input_teks_film("Author", baru.author, sizeof(baru.author));
+    input_teks_film("Genre", baru.genre, sizeof(baru.genre));
+    baru.menit = format_input("Durasi (menit)", DURASI_MIN, DURASI_MAKS);
+    input_tanggal_rilis(&baru);
+    input_sinopsis(baru.sinopsis, sizeof(baru.sinopsis));
+    input_harga_film(&baru);
+
+    // cek ulang sebelum disimpan
+    system("cls");
+    judul("CEK DATA FILM BARU");
+    cetak_detail_film(&baru);
+    printf("\n");
+    menu("SIMPAN FILM INI?", opsi_simpan, 2);
+    if (format_input("Pilihan Anda", 1, 2) == 2)
+    {
+        printf(" %sFilm batal ditambahkan.%s\n", CLR_YELLOW, CLR_RESET);
+        tekan_enter();
+        return;
+    }
+
+    film[slot] = baru;
+    if (!simpan_film(film, MAKS_FILM))
+    {
+        memset(&film[slot], 0, sizeof(film[slot])); // gagal -> kembalikan seperti semula
+        printf(" %sGagal menyimpan %s!%s\n", CLR_RED, NAMA_FILE_FILM, CLR_RESET);
+        tekan_enter();
+        return;
+    }
+    kosongkan_kursi_film(slot); // film baru mulai dengan kursi kosong semua
+
+    printf(" %sFilm berhasil ditambahkan sebagai film nomor %d.%s\n", CLR_GREEN, slot + 1, CLR_RESET);
+    tekan_enter();
+}
+
+// ---------- UPDATE: edit film ----------
+
+void edit_film(void)
+{
+    const char *opsi_edit[] = {"Judul", "Author", "Genre", "Durasi (jam tayang ikut berubah)",
+                               "Tanggal rilis", "Sinopsis", "Harga tiket (Regular & VIP)",
+                               "Selesai, kembali ke menu admin"};
+    data_film lama;
+    int idx, pil, aktif;
+
+    idx = pilih_film_admin("EDIT FILM");
+    if (idx == -1)
+    {
+        return;
+    }
+
+    while (1)
+    {
+        system("cls");
+        judul("EDIT FILM");
+        cetak_detail_film(&film[idx]);
+        printf("\n");
+        menu("BAGIAN YANG MAU DIEDIT", opsi_edit, 8);
+        pil = format_input("Pilihan Anda", 1, 8);
+        if (pil == 8)
+        {
+            return;
+        }
+
+        lama = film[idx]; // cadangan, dikembalikan kalau gagal menyimpan
+        switch (pil)
+        {
+        case 1:
+            if (!input_judul_film("Judul baru (0 = batal)", film[idx].judul, idx))
+            {
+                continue;
+            }
+            break;
+        case 2:
+            input_teks_film("Author baru", film[idx].author, sizeof(film[idx].author));
+            break;
+        case 3:
+            input_teks_film("Genre baru", film[idx].genre, sizeof(film[idx].genre));
+            break;
+        case 4:
+            aktif = hitung_pesanan_aktif(film[idx].judul);
+            if (aktif > 0)
+            {
+                printf(" %sMasih ada %d pesanan aktif untuk film ini.%s\n", CLR_RED, aktif, CLR_RESET);
+                printf(" %sBatalkan dulu lewat menu Kelola Pesanan Tiket.%s\n", CLR_GRAY, CLR_RESET);
+                tekan_enter();
+                continue;
+            }
+            film[idx].menit = format_input("Durasi baru (menit)", DURASI_MIN, DURASI_MAKS);
+            break;
+        case 5:
+            input_tanggal_rilis(&film[idx]);
+            break;
+        case 6:
+            input_sinopsis(film[idx].sinopsis, sizeof(film[idx].sinopsis));
+            break;
+        case 7:
+            input_harga_film(&film[idx]); // pesanan lama tetap pakai harga waktu dipesan
+            break;
+        }
+
+        if (!simpan_film(film, MAKS_FILM))
+        {
+            film[idx] = lama;
+            printf(" %sGagal menyimpan %s!%s\n", CLR_RED, NAMA_FILE_FILM, CLR_RESET);
+            tekan_enter();
+            continue;
+        }
+        if (strcmp(lama.judul, film[idx].judul) != 0)
+        {
+            ganti_judul_di_tiket(lama.judul, film[idx].judul); // pesanan ikut judul baru
+        }
+        if (lama.menit != film[idx].menit)
+        {
+            kosongkan_kursi_film(idx); // jam tayang berubah -> denah kursi lama tidak dipakai lagi
+        }
+        printf(" %sData film berhasil diubah.%s\n", CLR_GREEN, CLR_RESET);
+        tekan_enter();
+    }
+}
+
+// ---------- DELETE: hapus film ----------
+
+void hapus_film(void)
+{
+    const char *opsi_hapus[] = {"Ya, hapus film ini", "Tidak, kembali"};
+    data_film lama;
+    int idx, aktif;
+
+    idx = pilih_film_admin("HAPUS FILM");
+    if (idx == -1)
+    {
+        return;
+    }
+    aktif = hitung_pesanan_aktif(film[idx].judul);
+
+    system("cls");
+    judul("FILM YANG AKAN DIHAPUS");
+    cetak_detail_film(&film[idx]);
+    if (aktif > 0)
+    {
+        printf(" %sFilm ini masih punya %d pesanan aktif, jadi%s\n", CLR_RED, aktif, CLR_RESET);
+        printf(" %sbelum bisa dihapus. Batalkan dulu pesanannya%s\n", CLR_RED, CLR_RESET);
+        printf(" %slewat menu Kelola Pesanan Tiket.%s\n", CLR_RED, CLR_RESET);
+        tekan_enter();
+        return;
+    }
+
+    printf("\n");
+    menu("YAKIN HAPUS FILM INI?", opsi_hapus, 2);
+    if (format_input("Pilihan Anda", 1, 2) == 2)
+    {
+        return;
+    }
+
+    lama = film[idx];
+    memset(&film[idx], 0, sizeof(film[idx])); // slot kosong = judul kosong (nomor film lain tetap)
+    if (!simpan_film(film, MAKS_FILM))
+    {
+        film[idx] = lama;
+        printf(" %sGagal menyimpan %s!%s\n", CLR_RED, NAMA_FILE_FILM, CLR_RESET);
+        tekan_enter();
+        return;
+    }
+    kosongkan_kursi_film(idx);
+
+    printf(" %sFilm \"%s\" berhasil dihapus.%s\n", CLR_GREEN, lama.judul, CLR_RESET);
+    tekan_enter();
+}
+
+// ==========================================
 // ROLE USER FUNC
 // ==========================================
 
@@ -2316,20 +3111,19 @@ int userRole = -1; // guest
 
 void role()
 {
-    int choice;
     const char *mn[] = {"User", "Admin"};
     int uk_menu = 2;
 
+    system("cls");
     judul("PILIH ROLE ANDA SAAT INI");
     printf("\n\n");
 
-    // 1. Tampilkan tabel menu + kotak input
+    // 1. Tampilkan tabel menu + kotak input (1 = User, 2 = Admin)
     menu("ROLE YANG TERSEDIA", mn, uk_menu);
-    userRole = format_input("Pilihan anda", 0, 1);
+    userRole = (format_input("Pilihan anda", 1, 2) == 1) ? USER : ADMIN;
 
     tekan_enter();
     system("cls");
-    main_menu();
 }
 
 void roleUser()
@@ -2362,20 +3156,71 @@ void roleUser()
     }
 }
 
+void roleAdmin()
+{
+    const char *mn[] = {"Lihat Daftar Film", "Tambah Film", "Edit Film (termasuk harga)", "Hapus Film",
+                        "Kelola Pesanan Tiket", "Logout"};
+
+    if (!login_admin())
+    {
+        return; // gagal login / pilih kembali -> balik ke pilih role
+    }
+
+    // di-loop supaya setelah tiap fitur kembali lagi ke menu admin
+    while (1)
+    {
+        system("cls");
+        judul("ANDA BERTINDAK SEBAGAI ADMIN");
+        printf("\n\n");
+
+        menu("MENU ADMIN NGAWIFLIX", mn, 6);
+        int choice = format_input("Pilihan Anda", 1, 6);
+
+        switch (choice)
+        {
+        case 1:
+            lihat_film(); // sama dengan menu 1 user (daftar film + cari)
+            break;
+        case 2:
+            tambah_film();
+            break;
+        case 3:
+            edit_film();
+            break;
+        case 4:
+            hapus_film();
+            break;
+        case 5:
+            riwayat_pesanan(); // sama dengan menu 3 user: lihat, cari, ubah, batalkan pesanan
+            break;
+        case 6:
+            return; // logout
+        }
+    }
+}
+
 // ==========================================
 // PROGRAM UTAMA
 // ==========================================
 
 void main_menu()
 {
-
-    if (userRole == -1)
+    while (1)
     {
-        role();
-    }
-    else if (userRole == 1)
-    { // role sebagai USER
-        roleUser();
+        if (userRole == -1)
+        {
+            role(); // pilih role dulu
+        }
+        else if (userRole == USER)
+        {
+            roleUser();
+            return; // user pilih "Keluar dari Aplikasi"
+        }
+        else if (userRole == ADMIN)
+        {
+            roleAdmin();   // selesai kalau logout / gagal login
+            userRole = -1; // balik ke pilih role
+        }
     }
 }
 
@@ -2384,6 +3229,13 @@ int main(void)
     if (!muat_film(film))
     {
         fprintf(stderr, "Pastikan %s tersedia di folder kerja program.\n", NAMA_FILE_FILM);
+        return EXIT_FAILURE;
+    }
+    if (!tiket_dat_valid())
+    {
+        fprintf(stderr, "Isi %s tidak cocok dengan versi program ini (data pesanan dari versi lama).\n", NAMA_FILE_TIKET);
+        fprintf(stderr, "Hapus %s dan kursi.dat di folder program ini, lalu jalankan lagi.\n", NAMA_FILE_TIKET);
+        tekan_enter(); // supaya pesannya sempat terbaca sebelum jendela tertutup
         return EXIT_FAILURE;
     }
 
